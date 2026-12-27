@@ -47,3 +47,10 @@ Date: 2026-12-27. Scope: initial build before the first push.
   `R`, invalid placement toast, hover preview (5 valid / 4 invalid cells), pick
   up placed ship, random placement (17 ship cells), battle start, shot exchange,
   full game to the defeat overlay, rematch reset, no console errors.
+- Fullscreen follow-up: the `Vollbild` button and the `F` key enter and leave
+  fullscreen in Chromium; the button label and `aria-pressed` follow the state.
+  At 844 × 390 (landscape phone) placement and battle both fit in exactly one
+  viewport without scrolling. `manifest.webmanifest` and all three PNG icons are
+  served with HTTP 200 and the right content types. Android's system Game Mode
+  is outside web control; landscape lock and wake lock could only be tested for
+  graceful fallback in headless Chromium, not on a real Android device.

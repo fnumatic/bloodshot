@@ -2,11 +2,16 @@
 <html lang="de">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="description" content="Schiffe versenken gegen einen Gegner mit Zielsuche. Geschrieben in Blood, kompiliert nach WebAssembly.">
   <meta name="theme-color" content="#071624">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <title>Schiffe versenken</title>
   <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="icon-192.png">
+  <link rel="manifest" href="manifest.webmanifest">
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -25,7 +30,10 @@
           <p class="tagline">Blood <span aria-hidden="true">·</span> WebAssembly <span aria-hidden="true">·</span> <span id="engine-state">lädt …</span></p>
         </div>
       </div>
-      <button id="new-game" class="btn btn-ghost" type="button">Neues Spiel</button>
+      <div class="top-actions">
+        <button id="fullscreen" class="btn btn-ghost" type="button" aria-pressed="false">Vollbild <kbd>F</kbd></button>
+        <button id="new-game" class="btn btn-ghost" type="button">Neues Spiel</button>
+      </div>
     </header>
 
     <p class="status" id="status" role="status" aria-live="polite">Wird geladen …</p>

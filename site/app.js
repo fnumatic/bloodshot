@@ -37,6 +37,7 @@ const els = {
   engine: $("engine-state"),
   status: $("status"),
   newGame: $("new-game"),
+  fullscreen: $("fullscreen"),
   ownBoard: $("own-board"),
   enemyBoard: $("enemy-board"),
   ownLock: $("own-lock"),
@@ -176,6 +177,84 @@ function showToast(message) {
 function addLog(cls, text) {
   log.unshift({ cls, text });
   if (log.length > 40) log.length = 40;
+}
+
+// ── Fullscreen and screen wake lock ─────────────────────────────────────────
+
+let wakeLock = null;
+
+function fullscreenElement() {
+  return document.fullscreenElement || document.webkitFullscreenElement || null;
+}
+
+function fullscreenSupported() {
+  const el = document.documentElement;
+  return typeof el.requestFullscreen === "function" || typeof el.webkitRequestFullscreen === "function";
+}
+
+async function toggleFullscreen() {
+  if (!fullscreenSupported()) return;
+  try {
+    if (fullscreenElement()) {
+      if (typeof document.exitFullscreen === "function") await document.exitFullscreen();
+      else document.webkitExitFullscreen();
+    } else {
+      const el = document.documentElement;
+      if (typeof el.requestFullscreen === "function") await el.requestFullscreen({ navigationUI: "hide" });
+      else el.webkitRequestFullscreen();
+    }
+  } catch {
+    showToast("Vollbild wurde vom Browser nicht erlaubt.");
+  }
+}
+
+async function acquireWakeLock() {
+  try {
+    if (!navigator.wakeLock || wakeLock) return;
+    wakeLock = await navigator.wakeLock.request("screen");
+    wakeLock.addEventListener("release", () => { wakeLock = null; });
+  } catch {
+    wakeLock = null;
+  }
+}
+
+async function releaseWakeLock() {
+  try {
+    if (wakeLock) await wakeLock.release();
+  } catch {}
+  wakeLock = null;
+}
+
+function updateFullscreenUi() {
+  const active = !!fullscreenElement();
+  if (!fullscreenSupported()) {
+    els.fullscreen.hidden = true;
+    return;
+  }
+  els.fullscreen.hidden = false;
+  document.body.classList.toggle("fs-active", active);
+  els.fullscreen.innerHTML = active ? "Vollbild beenden <kbd>F</kbd>" : "Vollbild <kbd>F</kbd>";
+  els.fullscreen.setAttribute("aria-pressed", active ? "true" : "false");
+}
+
+async function handleFullscreenChange() {
+  const active = !!fullscreenElement();
+  updateFullscreenUi();
+  if (active) {
+    // Phones rotate to landscape in fullscreen; desktops reject the lock and keep their layout.
+    try {
+      const coarse = window.matchMedia && window.matchMedia("(pointer: coarse)").matches;
+      if (coarse && screen.orientation && typeof screen.orientation.lock === "function") {
+        await screen.orientation.lock("landscape");
+      }
+    } catch {}
+    await acquireWakeLock();
+  } else {
+    try {
+      if (screen.orientation && typeof screen.orientation.unlock === "function") screen.orientation.unlock();
+    } catch {}
+    await releaseWakeLock();
+  }
 }
 
 // ── Game flow ───────────────────────────────────────────────────────────────
@@ -681,9 +760,20 @@ els.overlay.addEventListener("click", (ev) => {
   if (ev.target.closest("#again")) newGame();
 });
 
+els.fullscreen.addEventListener("click", toggleFullscreen);
+document.addEventListener("fullscreenchange", handleFullscreenChange);
+document.addEventListener("webkitfullscreenchange", handleFullscreenChange);
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible" && fullscreenElement()) acquireWakeLock();
+});
+
 window.addEventListener("keydown", (ev) => {
   if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
-  if (ev.key === "r" || ev.key === "R") {
+  if (ev.key === "f" || ev.key === "F") {
+    if (!fullscreenSupported()) return;
+    ev.preventDefault();
+    toggleFullscreen();
+  } else if (ev.key === "r" || ev.key === "R") {
     ev.preventDefault();
     rotate();
   }
@@ -696,4 +786,5 @@ els.enemyBoard.addEventListener("click", (ev) => {
   lastShotCell = Number(btn.dataset.i);
 }, true);
 
+updateFullscreenUi();
 boot();

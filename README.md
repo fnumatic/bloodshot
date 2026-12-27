@@ -54,6 +54,25 @@ gets back.
   the rendered state does not contain hidden fleet positions.
 - Randomness is a seeded xorshift64* inside Blood; tests pass fixed seeds.
 
+## Fullscreen and Android
+
+- The header button `Vollbild` or the key `F` toggles the browser Fullscreen API.
+  It works on desktop browsers and Android Chrome. On iPhone Safari, which has no
+  element fullscreen API, the button is hidden.
+- While fullscreen is active the page requests a screen wake lock where supported
+  and releases it again on exit. On touch devices it also asks for landscape
+  orientation.
+- Landscape phones get a compact layout: both boards side by side and the fleet
+  lists in two columns, so a 844 × 390 viewport fits without scrolling. Portrait
+  phones stack the boards as before.
+- `manifest.webmanifest` sets `display: fullscreen` and ships 192/512 px icons
+  plus a maskable icon. Installing the page via Chrome's "Zum Startbildschirm
+  hinzufügen" starts it without browser chrome, the closest a web app gets to
+  an Android game mode.
+- Android's system Game Mode (Game Dashboard / performance profiles) cannot be
+  switched on by a website. The player enables it in Android settings for the
+  browser or the installed web app.
+
 ## Layout
 
 ```
@@ -62,10 +81,11 @@ game_tests.blood     native Blood tests (14 tests)
 package.blood        Blood package manifest
 site/                static GitHub Pages site
   index.html         page skeleton
-  style.css          theme and animations
-  app.js             wasm loader, renderer, input handling
+  style.css          theme, fullscreen/landscape layout and animations
+  app.js             wasm loader, renderer, input, fullscreen and wake lock
+  manifest.webmanifest  installable web app manifest (display: fullscreen)
   game.wasm          release build of game.blood (committed for Pages)
-  favicon.svg
+  favicon.svg, icon-192.png, icon-512.png, icon-maskable-512.png
 scripts/build.sh     check, test and rebuild site/game.wasm
 .github/workflows/   GitHub Pages deployment from site/
 docs/review.md       self-review notes
