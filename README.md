@@ -6,7 +6,7 @@ WebAssembly (`wasm32-unknown-unknown`). A small vanilla JavaScript host renders
 the board and forwards clicks; there is no framework, no bundler and no runtime
 dependency.
 
-**Play online:** <https://fnumatic.github.io/sbtest/>
+**Play online:** <https://fnumatic.github.io/bloodshot/>
 
 The interface is in German (`Schiffe versenken`). The engine and browser host
 share no state: Blood owns the game, JavaScript only draws the JSON view it
