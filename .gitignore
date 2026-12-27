@@ -1,0 +1,10 @@
+# Local status note (not for publication)
+STATUS.md
+
+# Blood compiler store and cache
+.blood/
+*.profraw
+*.profdata
+
+# Temporary build output
+/out/

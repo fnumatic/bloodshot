@@ -1,0 +1,637 @@
+/// Schiffe versenken (Battleship) engine written in Blood.
+///
+/// The engine is a pure state machine: every exported function takes a JSON snapshot of the game,
+/// applies one action and returns the new snapshot plus a JSON view for the browser UI. That keeps
+/// the wasm ABI free of pointers and lets the same code run under native `blood test`.
+namespace schiffe
+
+pub const BOARD: u8 = 10
+pub const CELLS: u64 = 100
+pub const SHIP_COUNT: u64 = 5
+/// Ship lengths by id: Flugzeugträger, Schlachtschiff, Kreuzer, U-Boot, Zerstörer.
+pub const SHIP_SIZES: [u8; 5] = [5, 4, 3, 3, 2]
+
+pub const PHASE_PLACING: u8 = 0
+pub const PHASE_BATTLE: u8 = 1
+pub const PHASE_WON: u8 = 2
+pub const PHASE_LOST: u8 = 3
+
+pub const HIT_NONE: u8 = 0
+pub const HIT_MISS: u8 = 1
+pub const HIT_HIT: u8 = 2
+pub const HIT_SUNK: u8 = 3
+
+pub const NO_SHIP: u8 = 255
+
+pub const OK: i32 = 0
+pub const ERR_ARG: i32 = -1
+pub const ERR_BOUNDS: i32 = -2
+pub const ERR_OVERLAP: i32 = -3
+pub const ERR_TOUCH: i32 = -4
+pub const ERR_PHASE: i32 = -5
+pub const ERR_INCOMPLETE: i32 = -6
+pub const ERR_SHOT: i32 = -7
+pub const ERR_STATE: i32 = -8
+
+pub const ACTION_PLACE: u32 = 1
+pub const ACTION_REMOVE: u32 = 2
+pub const ACTION_CLEAR: u32 = 3
+pub const ACTION_RANDOM: u32 = 4
+pub const ACTION_START: u32 = 5
+pub const ACTION_SHOOT: u32 = 6
+
+@derive(std.Json, Copy, Eq)
+pub struct Ship {
+    pub cell: u8
+    pub dir: u8
+    pub placed: bool
+}
+
+@derive(std.Json)
+pub struct Game {
+    pub seed: u64
+    pub rng: u64
+    pub phase: u8
+    pub player: Vec<Ship>
+    pub enemy: Vec<Ship>
+    /// Shots fired by the player at the enemy board: 0 unknown, 1 miss, 2 hit, 3 sunk cell.
+    pub shots: Vec<u8>
+    /// Shots fired by the AI at the player board: 0 unknown, 1 miss, 2 hit, 3 sunk cell.
+    pub incoming: Vec<u8>
+    pub player_hit: u8
+    pub enemy_hit: u8
+    pub sunk_enemy: u8
+    pub sunk_player: u8
+    pub ai_last: u8
+}
+
+@derive(std.Json)
+pub struct ShipView {
+    pub id: u8
+    pub placed: bool
+    pub sunk: bool
+    pub hits: u8
+    /// Board cells of the ship. Enemy cells stay empty until the ship is sunk.
+    pub cells: Vec<u8>
+}
+
+@derive(std.Json)
+pub struct View {
+    /// Player board: 0 water, 1 ship, 2 ship hit, 3 ship sunk, 4 missed shot.
+    pub player_board: Vec<u8>
+    /// Enemy board as seen by the player: 0 unknown, 1 miss, 2 hit, 3 sunk cell.
+    pub enemy_board: Vec<u8>
+    pub player_ships: Vec<ShipView>
+    pub enemy_ships: Vec<ShipView>
+    pub phase: u8
+    pub player_hit: u8
+    pub enemy_hit: u8
+    pub sunk_enemy: u8
+    pub sunk_player: u8
+    pub ai_last: u8
+    pub player_remaining: u8
+    pub enemy_remaining: u8
+}
+
+// ── Helpers ─────────────────────────────────────────────────────────────────────────────────────
+
+fn empty_fleet() -> Vec<Ship> {
+    let fleet: Vec<Ship> = Vec.with_capacity<Ship>(SHIP_COUNT)
+    for _ in 0..SHIP_COUNT {
+        fleet.push(Ship { cell: 0, dir: 0, placed: false })
+    }
+    fleet
+}
+
+fn zeros() -> Vec<u8> {
+    Vec.filled<u8>(CELLS, 0)
+}
+
+@overflow(wrap)
+pub fn next_rand(x0: u64) -> u64 {
+    let x: u64 = x0
+    if x == 0 { return 0x9E37_79B9_7F4A_7C15 }
+    x ^= x >> 12
+    x ^= x << 25
+    x ^= x >> 27
+    x * 0x2545_F491_4F6C_DD1D
+}
+
+pub fn rng_seed(seed: u64) -> u64 {
+    let r: u64 = seed ^ 0x9E37_79B9_7F4A_7C15
+    for _ in 0..4 { r = next_rand(r) }
+    if r == 0 { 0x2545_F491_4F6C_DD1D } else { r }
+}
+
+/// Cells of a ship in reading order: left-to-right or top-to-bottom. Caller checks `fits` first.
+pub fn ship_cells(cell: u8, dir: u8, size: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(size.to_u64())
+    let x: u8 = cell % BOARD
+    let y: u8 = cell / BOARD
+    for i in 0..size.to_u64() {
+        if dir == 0 {
+            out.push(cell + i.to_u8())
+        } else {
+            out.push(cell + i.to_u8() * BOARD)
+        }
+    }
+    out
+}
+
+pub fn fits(cell: u8, dir: u8, size: u8) -> bool {
+    if cell >= 100 || dir > 1 || size == 0 { return false }
+    let x: u8 = cell % BOARD
+    let y: u8 = cell / BOARD
+    if dir == 0 { x + size <= BOARD } else { y + size <= BOARD }
+}
+
+fn near(a: u8, b: u8) -> bool {
+    if a > b { a - b <= 1 } else { b - a <= 1 }
+}
+
+/// True when any cell of `cells` touches any cell of `ship` (overlap or king-move adjacency).
+fn touches_ship(cells: Vec<u8>, ship: Ship, size: u8) -> bool {
+    if !ship.placed { return false }
+    let other = ship_cells(ship.cell, ship.dir, size)
+    for a in cells {
+        for b in other {
+            if near(a % BOARD, b % BOARD) && near(a / BOARD, b / BOARD) { return true }
+        }
+    }
+    false
+}
+
+/// Checks the placement of `size` at `cell`/`dir` against every placed ship in `fleet`, ignoring `skip`.
+pub fn check_against(fleet: Vec<Ship>, skip: u64, cell: u8, dir: u8, size: u8) -> i32 {
+    if !fits(cell, dir, size) { return ERR_BOUNDS }
+    let cells = ship_cells(cell, dir, size)
+    let i: u64 = 0
+    while i < fleet.len() {
+        if i != skip && fleet[i].placed {
+            if touches_ship(cells, fleet[i], SHIP_SIZES[i]) { return ERR_TOUCH }
+        }
+        i += 1
+    }
+    OK
+}
+
+/// Like `check_against`, but for a fleet under construction where only `0..count` entries exist.
+fn check_partial(fleet: Vec<Ship>, count: u64, cell: u8, dir: u8, size: u8) -> i32 {
+    if !fits(cell, dir, size) { return ERR_BOUNDS }
+    let cells = ship_cells(cell, dir, size)
+    let i: u64 = 0
+    while i < count {
+        if fleet[i].placed && touches_ship(cells, fleet[i], SHIP_SIZES[i]) { return ERR_TOUCH }
+        i += 1
+    }
+    OK
+}
+
+pub fn all_placed(fleet: Vec<Ship>) -> bool {
+    for s in fleet { if !s.placed { return false } }
+    true
+}
+
+// ── Game setup and placement ────────────────────────────────────────────────────────────────────
+
+pub fn new_game(seed: u64) -> Game {
+    Game {
+        seed: seed,
+        rng: rng_seed(seed),
+        phase: PHASE_PLACING,
+        player: empty_fleet(),
+        enemy: empty_fleet(),
+        shots: zeros(),
+        incoming: zeros(),
+        player_hit: HIT_NONE,
+        enemy_hit: HIT_NONE,
+        sunk_enemy: NO_SHIP,
+        sunk_player: NO_SHIP,
+        ai_last: NO_SHIP,
+    }
+}
+
+pub fn place_ship(mut g: Game, id: u8, cell: u8, dir: u8) -> i32 {
+    if g.phase != PHASE_PLACING { return ERR_PHASE }
+    if id.to_u64() >= SHIP_COUNT { return ERR_ARG }
+    if dir > 1 { return ERR_ARG }
+    let size: u8 = SHIP_SIZES[id.to_u64()]
+    let code = check_against(g.player, id.to_u64(), cell, dir, size)
+    if code != OK { return code }
+    g.player[id.to_u64()] = Ship { cell: cell, dir: dir, placed: true }
+    OK
+}
+
+pub fn remove_ship(mut g: Game, id: u8) -> i32 {
+    if g.phase != PHASE_PLACING { return ERR_PHASE }
+    if id.to_u64() >= SHIP_COUNT { return ERR_ARG }
+    g.player[id.to_u64()] = Ship { cell: 0, dir: 0, placed: false }
+    OK
+}
+
+pub fn clear_player(mut g: Game) -> i32 {
+    if g.phase != PHASE_PLACING { return ERR_PHASE }
+    g.player = empty_fleet()
+    OK
+}
+
+/// Random valid fleet without touching ships. Returns the fleet and the advanced RNG state.
+pub fn random_fleet(rng0: u64) -> (Vec<Ship>, u64) {
+    loop (r: u64 = rng0, round: u64 = 0) {
+        if round >= 4000 {
+            // Practically unreachable: fall back to a fixed valid layout.
+            let fallback = empty_fleet()
+            fallback[0] = Ship { cell: 0, dir: 0, placed: true }
+            fallback[1] = Ship { cell: 20, dir: 0, placed: true }
+            fallback[2] = Ship { cell: 40, dir: 0, placed: true }
+            fallback[3] = Ship { cell: 60, dir: 0, placed: true }
+            fallback[4] = Ship { cell: 80, dir: 0, placed: true }
+            break (fallback, r)
+        }
+        let placed = empty_fleet()
+        let failed = false
+        let i: u64 = 0
+        let rr: u64 = r
+        while i < SHIP_COUNT && !failed {
+            let size: u8 = SHIP_SIZES[i]
+            let done = false
+            let t: u64 = 0
+            while t < 600 && !done {
+                rr = next_rand(rr)
+                let cell: u8 = (rr % 100).to_u8()
+                let dir: u8 = ((rr >> 16) % 2).to_u8()
+                if check_partial(placed, i, cell, dir, size) == OK {
+                    placed[i] = Ship { cell: cell, dir: dir, placed: true }
+                    done = true
+                }
+                t += 1
+            }
+            if !done { failed = true } else { i += 1 }
+        }
+        if !failed { break (placed, rr) }
+        continue(rr, round + 1)
+    }
+}
+
+pub fn random_place(mut g: Game) -> i32 {
+    if g.phase != PHASE_PLACING { return ERR_PHASE }
+    let (fleet, r) = random_fleet(g.rng)
+    g.player = fleet
+    g.rng = r
+    OK
+}
+
+pub fn start_battle(mut g: Game) -> i32 {
+    if g.phase != PHASE_PLACING { return ERR_PHASE }
+    if !all_placed(g.player) { return ERR_INCOMPLETE }
+    let (fleet, r) = random_fleet(g.rng)
+    g.enemy = fleet
+    g.rng = r
+    g.shots = zeros()
+    g.incoming = zeros()
+    g.phase = PHASE_BATTLE
+    g.player_hit = HIT_NONE
+    g.enemy_hit = HIT_NONE
+    g.sunk_enemy = NO_SHIP
+    g.sunk_player = NO_SHIP
+    g.ai_last = NO_SHIP
+    OK
+}
+
+// ── Battle resolution ───────────────────────────────────────────────────────────────────────────
+
+/// Finds the ship in `fleet` covering `cell`; returns its id or `NO_SHIP`.
+pub fn ship_at(fleet: Vec<Ship>, cell: u8) -> u8 {
+    let i: u64 = 0
+    while i < fleet.len() {
+        if fleet[i].placed {
+            let cells = ship_cells(fleet[i].cell, fleet[i].dir, SHIP_SIZES[i])
+            for c in cells { if c == cell { return i.to_u8() } }
+        }
+        i += 1
+    }
+    NO_SHIP
+}
+
+/// Number of ship cells marked as a hit (2 or 3) on `board`.
+pub fn ship_hits(fleet: Vec<Ship>, id: u64, board: Vec<u8>) -> u8 {
+    let hits: u8 = 0
+    let cells = ship_cells(fleet[id].cell, fleet[id].dir, SHIP_SIZES[id])
+    for c in cells { if board[c.to_u64()] >= HIT_HIT { hits += 1 } }
+    hits
+}
+
+pub fn ship_sunk(fleet: Vec<Ship>, id: u64, board: Vec<u8>) -> bool {
+    fleet[id].placed && ship_hits(fleet, id, board) == SHIP_SIZES[id]
+}
+
+pub fn any_ship_at(fleet: Vec<Ship>, cell: u8) -> bool {
+    ship_at(fleet, cell) != NO_SHIP
+}
+
+fn remaining(fleet: Vec<Ship>, board: Vec<u8>) -> u8 {
+    let left: u8 = 0
+    let i: u64 = 0
+    while i < fleet.len() {
+        if fleet[i].placed && !ship_sunk(fleet, i, board) { left += 1 }
+        i += 1
+    }
+    left
+}
+
+/// Marks the player's shot at `cell` on `g.shots`; returns OK.
+fn resolve_player_shot(mut g: Game, cell: u8) {
+    let id = ship_at(g.enemy, cell)
+    if id == NO_SHIP {
+        g.shots[cell.to_u64()] = HIT_MISS
+        g.player_hit = HIT_MISS
+        g.sunk_enemy = NO_SHIP
+        return
+    }
+    g.shots[cell.to_u64()] = HIT_HIT
+    let idx: u64 = id.to_u64()
+    if ship_hits(g.enemy, idx, g.shots) == SHIP_SIZES[idx] {
+        let cells = ship_cells(g.enemy[idx].cell, g.enemy[idx].dir, SHIP_SIZES[idx])
+        for c in cells { g.shots[c.to_u64()] = HIT_SUNK }
+        g.player_hit = HIT_SUNK
+        g.sunk_enemy = id
+    } else {
+        g.player_hit = HIT_HIT
+        g.sunk_enemy = NO_SHIP
+    }
+}
+
+/// Marks the AI's shot at `cell` on `g.incoming`.
+fn resolve_enemy_shot(mut g: Game, cell: u8) {
+    let id = ship_at(g.player, cell)
+    if id == NO_SHIP {
+        g.incoming[cell.to_u64()] = HIT_MISS
+        g.enemy_hit = HIT_MISS
+        g.sunk_player = NO_SHIP
+        return
+    }
+    g.incoming[cell.to_u64()] = HIT_HIT
+    let idx: u64 = id.to_u64()
+    if ship_hits(g.player, idx, g.incoming) == SHIP_SIZES[idx] {
+        let cells = ship_cells(g.player[idx].cell, g.player[idx].dir, SHIP_SIZES[idx])
+        for c in cells { g.incoming[c.to_u64()] = HIT_SUNK }
+        g.enemy_hit = HIT_SUNK
+        g.sunk_player = id
+    } else {
+        g.enemy_hit = HIT_HIT
+        g.sunk_player = NO_SHIP
+    }
+}
+
+pub fn shoot(mut g: Game, cell: u8) -> i32 {
+    if g.phase != PHASE_BATTLE { return ERR_PHASE }
+    if cell >= 100 { return ERR_ARG }
+    if g.shots[cell.to_u64()] != 0 { return ERR_SHOT }
+    resolve_player_shot(mut g, cell)
+    if remaining(g.enemy, g.shots) == 0 {
+        g.phase = PHASE_WON
+        g.enemy_hit = HIT_NONE
+        g.sunk_player = NO_SHIP
+        g.ai_last = NO_SHIP
+        return OK
+    }
+    let target = ai_choose(mut g)
+    resolve_enemy_shot(mut g, target)
+    g.ai_last = target
+    if remaining(g.player, g.incoming) == 0 { g.phase = PHASE_LOST }
+    OK
+}
+
+// ── AI ──────────────────────────────────────────────────────────────────────────────────────────
+
+fn offer(incoming: Vec<u8>, mut best: Vec<u8>, mut best_score: u8, c: u8, score: u8) {
+    if incoming[c.to_u64()] != 0 { return }
+    if score > best_score {
+        best.clear()
+        best.push(c)
+        best_score = score
+    } else if score == best_score {
+        best.push(c)
+    }
+}
+
+/// Adds the open orthogonal neighbours of one hit cell with the given score.
+fn offer_neighbours(incoming: Vec<u8>, mut best: Vec<u8>, mut best_score: u8, h: u8, score: u8) {
+    let x: u8 = h % BOARD
+    let y: u8 = h / BOARD
+    if x > 0 { offer(incoming, mut best, mut best_score, h - 1, score) }
+    if x < BOARD - 1 { offer(incoming, mut best, mut best_score, h + 1, score) }
+    if y > 0 { offer(incoming, mut best, mut best_score, h - BOARD, score) }
+    if y < BOARD - 1 { offer(incoming, mut best, mut best_score, h + BOARD, score) }
+}
+
+/// Feeds hit information of one unsunk player ship into the candidate list.
+fn offer_ship_targets(g: Game, mut best: Vec<u8>, mut best_score: u8, id: u64) {
+    let ship = g.player[id]
+    let cells = ship_cells(ship.cell, ship.dir, SHIP_SIZES[id])
+    let hits: Vec<u8> = Vec.with_capacity<u8>(SHIP_SIZES[id].to_u64())
+    for c in cells { if g.incoming[c.to_u64()] >= HIT_HIT { hits.push(c) } }
+    if hits.is_empty() { return }
+    if hits.len() >= 2 {
+        let first: u8 = hits[0]
+        let row0: u8 = first / BOARD
+        let col0: u8 = first % BOARD
+        let same_row = true
+        let same_col = true
+        for h in hits {
+            if h / BOARD != row0 { same_row = false }
+            if h % BOARD != col0 { same_col = false }
+        }
+        if same_row || same_col {
+            let min_c: u8 = first
+            let max_c: u8 = first
+            for h in hits {
+                let v: u8 = if same_row { h % BOARD } else { h / BOARD }
+                let lo: u8 = if same_row { min_c % BOARD } else { min_c / BOARD }
+                let hi: u8 = if same_row { max_c % BOARD } else { max_c / BOARD }
+                if v < lo { min_c = h }
+                if v > hi { max_c = h }
+            }
+            if same_row {
+                let x: u8 = min_c % BOARD
+                let y: u8 = min_c / BOARD
+                if x > 0 { offer(g.incoming, mut best, mut best_score, y * BOARD + x - 1, 3) }
+                let xr: u8 = max_c % BOARD
+                if xr < BOARD - 1 { offer(g.incoming, mut best, mut best_score, y * BOARD + xr + 1, 3) }
+            } else {
+                if min_c >= BOARD { offer(g.incoming, mut best, mut best_score, min_c - BOARD, 3) }
+                if max_c < 100 - BOARD { offer(g.incoming, mut best, mut best_score, max_c + BOARD, 3) }
+            }
+            return
+        }
+    }
+    // Single hit or hits not on one line: every open orthogonal neighbour is a target.
+    for h in hits { offer_neighbours(g.incoming, mut best, mut best_score, h, 2) }
+}
+
+/// Picks the next AI target: finish ships with open neighbours first, otherwise hunt on a checkerboard.
+pub fn ai_choose(mut g: Game) -> u8 {
+    let best: Vec<u8> = Vec.with_capacity<u8>(16)
+    let best_score: u8 = 0
+    let i: u64 = 0
+    while i < SHIP_COUNT {
+        if g.player[i].placed && !ship_sunk(g.player, i, g.incoming) {
+            offer_ship_targets(g, mut best, mut best_score, i)
+        }
+        i += 1
+    }
+    if best.is_empty() {
+        // Hunt mode: prefer cells of one checkerboard colour while any are open.
+        let even: Vec<u8> = Vec.with_capacity<u8>(50)
+        let odd: Vec<u8> = Vec.with_capacity<u8>(50)
+        let c: u64 = 0
+        while c < CELLS {
+            if g.incoming[c] == 0 {
+                let x: u8 = c.to_u8() % BOARD
+                let y: u8 = c.to_u8() / BOARD
+                if (x + y) % 2 == 0 { even.push(c.to_u8()) } else { odd.push(c.to_u8()) }
+            }
+            c += 1
+        }
+        let pool = if even.len() > 0 { even } else { odd }
+        if pool.len() == 0 { return NO_SHIP }
+        g.rng = next_rand(g.rng)
+        let pick: u64 = g.rng % pool.len()
+        return pool[pick]
+    }
+    g.rng = next_rand(g.rng)
+    let pick: u64 = g.rng % best.len()
+    best[pick]
+}
+
+// ── View and JSON snapshots ─────────────────────────────────────────────────────────────────────
+
+pub fn build_view(g: Game) -> View {
+    let player_board: Vec<u8> = zeros()
+    let player_ships: Vec<ShipView> = Vec.with_capacity<ShipView>(SHIP_COUNT)
+    let i: u64 = 0
+    while i < SHIP_COUNT {
+        let ship = g.player[i]
+        let sunk = ship_sunk(g.player, i, g.incoming)
+        let hits = if ship.placed { ship_hits(g.player, i, g.incoming) } else { 0 }
+        let own_cells: Vec<u8> = Vec.with_capacity<u8>(SHIP_SIZES[i].to_u64())
+        if ship.placed {
+            let cells = ship_cells(ship.cell, ship.dir, SHIP_SIZES[i])
+            for c in cells { own_cells.push(c) }
+        }
+        player_ships.push(ShipView { id: i.to_u8(), placed: ship.placed, sunk: sunk, hits: hits, cells: own_cells })
+        if ship.placed {
+            let cells = ship_cells(ship.cell, ship.dir, SHIP_SIZES[i])
+            for c in cells {
+                let shot = g.incoming[c.to_u64()]
+                if sunk {
+                    player_board[c.to_u64()] = 3
+                } else if shot >= HIT_HIT {
+                    player_board[c.to_u64()] = 2
+                } else {
+                    player_board[c.to_u64()] = 1
+                }
+            }
+        }
+        i += 1
+    }
+    // Missed AI shots stay visible on water cells.
+    let c: u64 = 0
+    while c < CELLS {
+        if g.incoming[c] == HIT_MISS { player_board[c] = 4 }
+        c += 1
+    }
+    let enemy_ships: Vec<ShipView> = Vec.with_capacity<ShipView>(SHIP_COUNT)
+    let enemy_board: Vec<u8> = Vec.with_capacity<u8>(CELLS)
+    let e: u64 = 0
+    while e < SHIP_COUNT {
+        let sunk = ship_sunk(g.enemy, e, g.shots)
+        let hits = if g.enemy[e].placed { ship_hits(g.enemy, e, g.shots) } else { 0 }
+        let enemy_cells: Vec<u8> = Vec.with_capacity<u8>(SHIP_SIZES[e].to_u64())
+        if sunk {
+            for c in ship_cells(g.enemy[e].cell, g.enemy[e].dir, SHIP_SIZES[e]) { enemy_cells.push(c) }
+        }
+        enemy_ships.push(ShipView { id: e.to_u8(), placed: g.enemy[e].placed, sunk: sunk, hits: hits, cells: enemy_cells })
+        e += 1
+    }
+    for code in g.shots { enemy_board.push(code) }
+    View {
+        player_board: player_board,
+        enemy_board: enemy_board,
+        player_ships: player_ships,
+        enemy_ships: enemy_ships,
+        phase: g.phase,
+        player_hit: g.player_hit,
+        enemy_hit: g.enemy_hit,
+        sunk_enemy: g.sunk_enemy,
+        sunk_player: g.sunk_player,
+        ai_last: g.ai_last,
+        player_remaining: remaining(g.player, g.incoming),
+        enemy_remaining: remaining(g.enemy, g.shots),
+    }
+}
+
+pub fn apply_action(mut g: Game, action: u32, a: u32, b: u32) -> i32 {
+    match action {
+        ACTION_PLACE => place_ship(mut g, (a & 0xFF).to_u8(), (b & 0xFF).to_u8(), ((b >> 8) & 0xFF).to_u8()),
+        ACTION_REMOVE => remove_ship(mut g, (a & 0xFF).to_u8()),
+        ACTION_CLEAR => clear_player(mut g),
+        ACTION_RANDOM => random_place(mut g),
+        ACTION_START => start_battle(mut g),
+        ACTION_SHOOT => shoot(mut g, (a & 0xFF).to_u8()),
+        _ => ERR_ARG,
+    }
+}
+
+fn decode_game(state: [u8]) -> Option<Game> {
+    let parsed: Option<Game> = try {
+        Option.Some(std.json.decode<Game>(std.text.from_utf8_slice(state)?)?)
+    } catch {
+        _ => Option.None,
+    }
+    parsed
+}
+
+fn write_json(s: str, mut out: [u8]) -> i32 {
+    let n: u64 = std.num.min(s.len(), out.len())
+    for i in 0..n { out[i] = s.byte(i) }
+    if n < out.len() { out[n] = 0 }
+    if n < s.len() { -1 } else { 0 }
+}
+
+fn write_state_view(g: Game, mut state_out: [u8], mut view_out: [u8]) -> i32 {
+    let sj = std.json.encode(g)
+    let vj = std.json.encode(build_view(g))
+    let a = write_json(sj, mut state_out)
+    let b = write_json(vj, mut view_out)
+    if a != 0 { return -1 }
+    if b != 0 { return -2 }
+    0
+}
+
+// ── WebAssembly exports (C ABI: slices cross as pointer + length) ──────────────────────────────
+
+/// Starts a new game. Writes the state JSON and the view JSON (both NUL-terminated).
+@export("g_new")
+pub fn exported_new(seed: u64, mut state_out: [u8], mut view_out: [u8]) -> i32 {
+    write_state_view(new_game(seed), mut state_out, mut view_out)
+}
+
+/// Applies one action. Writes the next state JSON and view JSON; returns an error code on failure.
+@export("g_action")
+pub fn exported_action(state: [u8], action: u32, a: u32, b: u32, mut state_out: [u8], mut view_out: [u8]) -> i32 {
+    let decoded = decode_game(state)
+    let g = match decoded {
+        .Some(value) => value,
+        .None => return ERR_STATE,
+    }
+    let code = apply_action(mut g, action, a, b)
+    if code != OK { return code }
+    write_state_view(g, mut state_out, mut view_out)
+}
+
+/// Keep-alive anchor for the export set.
+@export("g_root")
+pub fn root(flag: u32) -> u32 {
+    0x424C_4431 ^ (flag & 0)
+}

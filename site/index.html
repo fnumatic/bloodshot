@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Schiffe versenken gegen einen Gegner mit Zielsuche. Geschrieben in Blood, kompiliert nach WebAssembly.">
+  <meta name="theme-color" content="#071624">
+  <title>Schiffe versenken</title>
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="app">
+    <header class="top">
+      <div class="brand">
+        <div class="emblem" aria-hidden="true">
+          <svg viewBox="0 0 48 48" role="img" aria-hidden="true">
+            <circle cx="24" cy="24" r="23" fill="none" stroke="currentColor" stroke-width="1.5" opacity=".35"/>
+            <path d="M24 9v25M17 16h14M20 34h8" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"/>
+            <path d="M9 38c5 3 10 3 15 0s10-3 15 0" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" opacity=".85"/>
+          </svg>
+        </div>
+        <div>
+          <h1>Schiffe versenken</h1>
+          <p class="tagline">Blood <span aria-hidden="true">·</span> WebAssembly <span aria-hidden="true">·</span> <span id="engine-state">lädt …</span></p>
+        </div>
+      </div>
+      <button id="new-game" class="btn btn-ghost" type="button">Neues Spiel</button>
+    </header>
+
+    <p class="status" id="status" role="status" aria-live="polite">Wird geladen …</p>
+
+    <main class="layout">
+      <section class="boards" aria-label="Spielbretter">
+        <article class="board-panel" id="panel-own">
+          <div class="panel-head">
+            <h2>Deine Flotte</h2>
+            <span class="badge" id="own-badge">0 / 5</span>
+          </div>
+          <div class="board-wrap">
+            <div class="board" id="own-board" aria-label="Eigenes Feld"></div>
+            <div class="board-lock" id="own-lock" hidden>
+              <span>Die Schlacht läuft</span>
+            </div>
+          </div>
+        </article>
+
+        <article class="board-panel" id="panel-enemy">
+          <div class="panel-head">
+            <h2>Gegnerisches Gewässer</h2>
+            <span class="badge" id="enemy-badge">5 Schiffe</span>
+          </div>
+          <div class="board-wrap">
+            <div class="board" id="enemy-board" aria-label="Gegnerisches Feld"></div>
+            <div class="board-lock" id="enemy-lock">
+              <span>Erst die eigene Flotte aufstellen</span>
+            </div>
+          </div>
+        </article>
+      </section>
+
+      <aside class="side">
+        <section class="card" aria-labelledby="fleet-title">
+          <h2 id="fleet-title">Aufstellung</h2>
+          <div id="dock" class="dock"></div>
+          <div class="dock-actions" id="placement-actions">
+            <button id="rotate" class="btn btn-secondary" type="button">Drehen <kbd>R</kbd></button>
+            <button id="random-place" class="btn btn-secondary" type="button">Zufällig</button>
+            <button id="clear-fleet" class="btn btn-secondary" type="button">Leeren</button>
+            <button id="start-battle" class="btn btn-primary btn-wide" type="button">Schlacht starten</button>
+          </div>
+          <p class="hint" id="hint">Schiff wählen, dann auf dein Feld klicken. Schiffe dürfen sich nicht berühren.</p>
+        </section>
+
+        <section class="card log-card" aria-labelledby="log-title">
+          <h2 id="log-title">Funklog</h2>
+          <ol id="log" class="log"></ol>
+        </section>
+      </aside>
+    </main>
+
+    <footer class="foot">
+      <span>10 × 10 Feld</span><span>5 Schiffe</span><span>Abwechselnd schießen</span>
+      <span>Engine: Blood, kompiliert nach WebAssembly</span>
+    </footer>
+  </div>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <div id="overlay" class="overlay" hidden></div>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>

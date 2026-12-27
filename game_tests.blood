@@ -1,0 +1,365 @@
+/// Native tests for the Schiffe versenken engine. Run with `blood test`.
+namespace schiffe
+
+/// A fixed, valid, non-touching fleet: rows 0, 2, 4, 6, 8 starting at column 0.
+fn place_known(mut g: Game) {
+    assert place_ship(mut g, 0, 0, 0) == OK
+    assert place_ship(mut g, 1, 20, 0) == OK
+    assert place_ship(mut g, 2, 40, 0) == OK
+    assert place_ship(mut g, 3, 60, 0) == OK
+    assert place_ship(mut g, 4, 80, 0) == OK
+}
+
+fn assert_fleet_valid(g: Game, fleet: Vec<Ship>, label: str) {
+    assert all_placed(fleet) || label == "player"
+    let i: u64 = 0
+    while i < SHIP_COUNT {
+        assert fleet[i].placed
+        assert fits(fleet[i].cell, fleet[i].dir, SHIP_SIZES[i])
+        let cells = ship_cells(fleet[i].cell, fleet[i].dir, SHIP_SIZES[i])
+        assert cells.len() == SHIP_SIZES[i].to_u64()
+        let j: u64 = i + 1
+        while j < SHIP_COUNT {
+            let other = ship_cells(fleet[j].cell, fleet[j].dir, SHIP_SIZES[j])
+            for a in cells {
+                for b in other {
+                    let near_x = near(a % BOARD, b % BOARD)
+                    let near_y = near(a / BOARD, b / BOARD)
+                    assert !(near_x && near_y)
+                }
+            }
+            j += 1
+        }
+        i += 1
+    }
+}
+
+test "rng is deterministic, nonzero and advances" {
+    assert rng_seed(7) != 0
+    assert rng_seed(7) == rng_seed(7)
+    assert rng_seed(7) != rng_seed(8)
+    let a = next_rand(12345)
+    assert a != 12345
+    assert next_rand(0) != 0
+}
+
+test "ship cells follow orientation" {
+    assert ship_cells(0, 0, 5).view_of() == [0, 1, 2, 3, 4]
+    assert ship_cells(13, 0, 3).view_of() == [13, 14, 15]
+    assert ship_cells(0, 1, 5).view_of() == [0, 10, 20, 30, 40]
+    assert ship_cells(35, 1, 3).view_of() == [35, 45, 55]
+    assert ship_cells(99, 0, 1).view_of() == [99]
+}
+
+test "fits rejects board edges and bad arguments" {
+    assert fits(0, 0, 5)
+    assert fits(5, 0, 5)
+    assert !fits(6, 0, 5)
+    assert fits(0, 1, 5)
+    assert fits(50, 1, 5)
+    assert !fits(60, 1, 5)
+    assert !fits(99, 0, 2)
+    assert !fits(100, 0, 1)
+    assert !fits(0, 2, 1)
+    assert !fits(0, 0, 0)
+}
+
+test "placement enforces bounds, overlap and no-touch" {
+    let g = new_game(1)
+    assert place_ship(mut g, 0, 6, 0) == ERR_BOUNDS
+    assert place_ship(mut g, 0, 60, 1) == ERR_BOUNDS
+    assert place_ship(mut g, 5, 0, 0) == ERR_ARG
+    assert place_ship(mut g, 0, 0, 2) == ERR_ARG
+    assert place_ship(mut g, 0, 0, 0) == OK
+    // Overlapping the carrier.
+    assert place_ship(mut g, 1, 3, 0) == ERR_TOUCH
+    // Directly below the carrier is touching, too.
+    assert place_ship(mut g, 1, 10, 0) == ERR_TOUCH
+    // Diagonal adjacency counts as touching.
+    assert place_ship(mut g, 1, 11, 0) == ERR_TOUCH
+    // One row of water in between is fine.
+    assert place_ship(mut g, 4, 20, 0) == OK
+    // Re-placing the same ship at a new spot is allowed and frees the old cells.
+    assert place_ship(mut g, 0, 50, 0) == OK
+    assert place_ship(mut g, 1, 0, 0) == OK
+}
+
+test "remove, clear and random placement" {
+    let g = new_game(2)
+    assert remove_ship(mut g, 0) == OK
+    assert place_ship(mut g, 0, 0, 0) == OK
+    assert remove_ship(mut g, 0) == OK
+    assert !g.player[0].placed
+    assert place_ship(mut g, 0, 0, 0) == OK
+    assert clear_player(mut g) == OK
+    assert !g.player[0].placed
+    assert remove_ship(mut g, 9) == ERR_ARG
+
+    let r = rng_seed(99)
+    for seed in 0..120u64 {
+        let (fleet, r2) = random_fleet(next_rand(r + seed))
+        assert r2 != 0
+        let check = new_game(seed)
+        // A fleet from random_fleet must satisfy the same rules as manual placement.
+        let i: u64 = 0
+        while i < SHIP_COUNT {
+            assert fleet[i].placed
+            assert fits(fleet[i].cell, fleet[i].dir, SHIP_SIZES[i])
+            let j: u64 = i + 1
+            while j < SHIP_COUNT {
+                let a = ship_cells(fleet[i].cell, fleet[i].dir, SHIP_SIZES[i])
+                let b = ship_cells(fleet[j].cell, fleet[j].dir, SHIP_SIZES[j])
+                for ca in a {
+                    for cb in b {
+                        assert !(near(ca % BOARD, cb % BOARD) && near(ca / BOARD, cb / BOARD))
+                    }
+                }
+                j += 1
+            }
+            i += 1
+        }
+    }
+    let g2 = new_game(5)
+    assert random_place(mut g2) == OK
+    assert_fleet_valid(g2, g2.player, "player")
+}
+
+test "battle starts only with a complete fleet" {
+    let g = new_game(3)
+    assert start_battle(mut g) == ERR_INCOMPLETE
+    assert place_ship(mut g, 0, 0, 0) == OK
+    assert start_battle(mut g) == ERR_INCOMPLETE
+    assert clear_player(mut g) == OK
+    assert random_place(mut g) == OK
+    assert start_battle(mut g) == OK
+    assert g.phase == PHASE_BATTLE
+    assert start_battle(mut g) == ERR_PHASE
+    assert random_place(mut g) == ERR_PHASE
+    assert clear_player(mut g) == ERR_PHASE
+    assert place_ship(mut g, 0, 0, 0) == ERR_PHASE
+    assert remove_ship(mut g, 0) == ERR_PHASE
+}
+
+test "shots resolve hits, misses, repeats and turns" {
+    let g = new_game(4)
+    place_known(mut g)
+    assert start_battle(mut g) == OK
+    // Shooting before battle is refused, and so are bad cells.
+    let pre = new_game(4)
+    assert shoot(mut pre, 0) == ERR_PHASE
+    assert shoot(mut g, 100) == ERR_ARG
+
+    let target = g.enemy[0].cell
+    let before_incoming: u8 = 0
+    for v in g.incoming { if v != 0 { before_incoming += 1 } }
+    assert shoot(mut g, target) == OK
+    assert g.player_hit == HIT_HIT || g.player_hit == HIT_SUNK
+    assert g.shots[target.to_u64()] >= HIT_HIT
+    assert shoot(mut g, target) == ERR_SHOT
+    // The AI answered exactly one shot on a fresh cell.
+    let after_incoming: u8 = 0
+    for v in g.incoming { if v != 0 { after_incoming += 1 } }
+    assert after_incoming == before_incoming + 1
+    assert g.ai_last != NO_SHIP
+    assert g.incoming[g.ai_last.to_u64()] != 0
+}
+
+test "sinking the last enemy ship wins immediately" {
+    let g = new_game(6)
+    place_known(mut g)
+    assert start_battle(mut g) == OK
+    // Mark every enemy ship as hit except one cell of ship 0: one shot must finish the game.
+    let i: u64 = 0
+    while i < SHIP_COUNT {
+        let cells = ship_cells(g.enemy[i].cell, g.enemy[i].dir, SHIP_SIZES[i])
+        for c in cells {
+            if i != 0 || c != cells[0] {
+                g.shots[c.to_u64()] = HIT_SUNK
+            }
+        }
+        i += 1
+    }
+    let last = ship_cells(g.enemy[0].cell, g.enemy[0].dir, SHIP_SIZES[0])[0]
+    assert remaining(g.enemy, g.shots) == 1
+    let incoming_before: u64 = 0
+    for v in g.incoming { if v != 0 { incoming_before += 1 } }
+    assert shoot(mut g, last) == OK
+    assert g.phase == PHASE_WON
+    assert g.player_hit == HIT_SUNK
+    assert g.sunk_enemy == 0
+    assert remaining(g.enemy, g.shots) == 0
+    // The game ended before the AI could shoot again.
+    let incoming_after: u64 = 0
+    for v in g.incoming { if v != 0 { incoming_after += 1 } }
+    assert incoming_after == incoming_before
+    assert shoot(mut g, last) == ERR_PHASE
+}
+
+test "the AI finishes a last open ship cell and wins" {
+    let g = new_game(7)
+    place_known(mut g)
+    assert start_battle(mut g) == OK
+    // Player ships 0..3 are sunk; ship 4 (cells 80, 81) has hit 80 and open 81.
+    let i: u64 = 0
+    while i < 4 {
+        let cells = ship_cells(g.player[i].cell, g.player[i].dir, SHIP_SIZES[i])
+        for c in cells { g.incoming[c.to_u64()] = HIT_SUNK }
+        i += 1
+    }
+    g.incoming[80] = HIT_HIT
+    g.incoming[70] = HIT_MISS
+    g.incoming[90] = HIT_MISS
+    // Find an enemy water cell for the player's miss.
+    let water: u8 = NO_SHIP
+    let c: u64 = 0
+    while c < CELLS && water == NO_SHIP {
+        let ci: u8 = c.to_u8()
+        if !any_ship_at(g.enemy, ci) { water = ci }
+        c += 1
+    }
+    assert water != NO_SHIP
+    assert remaining(g.player, g.incoming) == 1
+    assert shoot(mut g, water) == OK
+    assert g.player_hit == HIT_MISS
+    assert g.phase == PHASE_LOST
+    assert g.ai_last == 81
+    assert g.enemy_hit == HIT_SUNK
+    assert g.sunk_player == 4
+    assert remaining(g.player, g.incoming) == 0
+}
+
+test "AI targeting: single hit hunts neighbours, two hits extend the line, sunk ships are ignored" {
+    let g = new_game(8)
+    place_known(mut g)
+    assert start_battle(mut g) == OK
+    // Single hit at (0,0): both open neighbours are valid targets.
+    g.incoming[0] = HIT_HIT
+    let first = ai_choose(mut g)
+    assert first == 1 || first == 10
+    // One neighbour is a miss, the other one is forced.
+    g.incoming[1] = HIT_MISS
+    assert ai_choose(mut g) == 10
+    // Two horizontal hits: extend at the open end (cell 2); cell 10 is still open but less likely.
+    g.incoming[1] = HIT_HIT
+    assert ai_choose(mut g) == 2
+    // All neighbours of the sunk ship are misses; the AI hunts somewhere else.
+    let g2 = new_game(9)
+    place_known(mut g2)
+    assert start_battle(mut g2) == OK
+    for c in ship_cells(0, 0, 5) { g2.incoming[c.to_u64()] = HIT_SUNK }
+    g2.incoming[5] = HIT_MISS
+    g2.incoming[10] = HIT_MISS
+    g2.incoming[11] = HIT_MISS
+    g2.incoming[12] = HIT_MISS
+    g2.incoming[13] = HIT_MISS
+    g2.incoming[14] = HIT_MISS
+    let hunt = ai_choose(mut g2)
+    assert hunt < 100
+    assert g2.incoming[hunt.to_u64()] == 0
+    // The checkerboard hunt prefers even cells while they exist.
+    let x: u8 = hunt % BOARD
+    let y: u8 = hunt / BOARD
+    assert (x + y) % 2 == 0
+}
+
+test "AI vertical line extension" {
+    // Ship 0 vertical at column 3, rows 0..4; the rest sit in columns 6..9 on even rows.
+    let g2 = new_game(10)
+    assert place_ship(mut g2, 0, 3, 1) == OK
+    assert place_ship(mut g2, 1, 6, 0) == OK
+    assert place_ship(mut g2, 2, 26, 0) == OK
+    assert place_ship(mut g2, 3, 46, 0) == OK
+    assert place_ship(mut g2, 4, 66, 0) == OK
+    assert start_battle(mut g2) == OK
+    g2.incoming[13] = HIT_HIT
+    let one = ai_choose(mut g2)
+    assert one == 3 || one == 23 || one == 12 || one == 14
+    g2.incoming[3] = HIT_HIT
+    // Two vertical hits at 3 and 13: the open line end is 23 (row 3).
+    assert ai_choose(mut g2) == 23
+}
+
+test "a full automatic game always ends with a consistent result" {
+    let wins: u64 = 0
+    let losses: u64 = 0
+    for seed in 0..60u64 {
+        let g = new_game(seed)
+        place_known(mut g)
+        assert start_battle(mut g) == OK
+        let turns: u64 = 0
+        while g.phase == PHASE_BATTLE && turns < 300 {
+            // Player shoots the first open enemy cell.
+            let cell: u64 = 0
+            while cell < CELLS && g.shots[cell] != 0 { cell += 1 }
+            assert cell < CELLS
+            assert shoot(mut g, cell.to_u8()) == OK
+            turns += 1
+        }
+        assert g.phase == PHASE_WON || g.phase == PHASE_LOST
+        assert turns <= 100
+        if g.phase == PHASE_WON { wins += 1 } else { losses += 1 }
+        assert remaining(g.enemy, g.shots) == 0 || remaining(g.player, g.incoming) == 0
+        if g.phase == PHASE_WON { assert remaining(g.enemy, g.shots) == 0 }
+        if g.phase == PHASE_LOST { assert remaining(g.player, g.incoming) == 0 }
+        // Every AI shot landed on a distinct cell.
+        let seen: u64 = 0
+        for v in g.incoming { if v != 0 { seen += 1 } }
+        assert seen <= turns
+        // View stays consistent with the state.
+        let view = build_view(g)
+        assert view.phase == g.phase
+        assert view.enemy_board.len() == CELLS
+        assert view.player_board.len() == CELLS
+        assert view.player_ships.len() == SHIP_COUNT
+        assert view.enemy_ships.len() == SHIP_COUNT
+    }
+    // A sequential scan is slow, so the hunting AI usually wins; a dedicated test covers the win path.
+    assert wins + losses == 60
+}
+
+test "JSON round trip and action dispatch" {
+    let g = new_game(11)
+    let text = std.json.encode(g)
+    let back: Game = std.json.decode<Game>(text) ?? new_game(0)
+    assert back.seed == 11
+    assert back.phase == PHASE_PLACING
+    assert back.player.len() == SHIP_COUNT
+    assert back.shots.len() == CELLS
+
+    let g1 = new_game(11)
+    assert apply_action(mut g1, ACTION_PLACE, 0, 0 | (0 << 8)) == OK
+    assert g1.player[0].placed
+    assert apply_action(mut g1, ACTION_PLACE, 1, 10 | (0 << 8)) == ERR_TOUCH
+    assert apply_action(mut g1, ACTION_REMOVE, 0, 0) == OK
+    assert !g1.player[0].placed
+    assert apply_action(mut g1, ACTION_RANDOM, 0, 0) == OK
+    assert all_placed(g1.player)
+    assert apply_action(mut g1, ACTION_START, 0, 0) == OK
+    assert g1.phase == PHASE_BATTLE
+    assert apply_action(mut g1, 99, 0, 0) == ERR_ARG
+    let view = build_view(g1)
+    let vj = std.json.encode(view)
+    assert vj.contains("\"phase\":1")
+    assert vj.contains("\"enemy_board\":[")
+}
+
+test "view renders player ships and missed shots" {
+    let g = new_game(12)
+    place_known(mut g)
+    assert start_battle(mut g) == OK
+    g.incoming[0] = HIT_HIT
+    g.incoming[50] = HIT_MISS
+    let view = build_view(g)
+    assert view.player_board[0] == 2
+    assert view.player_board[1] == 1
+    assert view.player_board[50] == 4
+    assert view.player_ships[0].hits == 1
+    assert !view.player_ships[0].sunk
+    assert view.player_remaining == 5
+    assert view.enemy_remaining == 5
+    for c in ship_cells(0, 0, 5) { g.incoming[c.to_u64()] = HIT_SUNK }
+    let v2 = build_view(g)
+    assert v2.player_ships[0].sunk
+    assert v2.player_board[0] == 3
+    assert v2.player_remaining == 4
+}

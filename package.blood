@@ -1,0 +1,9 @@
+/// Schiffe versenken: a Battleship game in Blood, compiled to WebAssembly for the browser.
+Package {
+    name: "schiffe-versenken"
+    src: "."
+    entry: "schiffe.root"
+    caps: []
+    test_caps: []
+    ffi: Ffi { symbols: ["g_*"] }
+}
